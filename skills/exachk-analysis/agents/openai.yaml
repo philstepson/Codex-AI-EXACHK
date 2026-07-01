@@ -1,0 +1,4 @@
+interface:
+  display_name: "ExaCHK Analysis"
+  short_description: "Analyze ExaCHK workload-capacity ZIP files."
+  default_prompt: "Analyze the ExaCHK workload-capacity archives and generate capacity reports."

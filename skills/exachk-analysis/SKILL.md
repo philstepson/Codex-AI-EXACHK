@@ -1,0 +1,81 @@
+---
+name: exachk-analysis
+description: Analyze Oracle ExaCHK workload-capacity ZIP collections for Exadata capacity planning. Use when Codex needs to inspect ExaCHK/AHF workload-capacity archives, generate per-cluster HTML reports, refresh 5-minute CSV summaries, or explain CPU, memory, and cell I/O capacity signals.
+---
+
+# ExaCHK Analysis
+
+## Workflow
+
+1. Read `AGENTS.md`, `README.md`, and `notes.md` first.
+2. Treat `exachk-data/*.zip` as the source of truth. Read ZIP members directly; do not manually unzip the large archives unless debugging a parser issue.
+3. Run the current analyzer from the project root:
+
+```bash
+PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py
+```
+
+Equivalent package entry point:
+
+```bash
+PYENV_VERSION=tools-311 python -m exachk_analyzer
+```
+
+4. Default output is the latest 90 days, written to `reports/exachk-analysis/`.
+5. Use `--days N` for another recent window or `--full-history` for all retained history.
+
+## Current Report Scope
+
+Default reports include:
+
+- Executive inventory and threshold summary.
+- CPU, memory, and cell I/O Plotly charts.
+- Database-server CPU capacity with available logical CPUs, available physical cores/OCPUs, used logical CPUs, used OCPUs, and busy percentage.
+- Storage-cell CPU utilization as percentage only because the current packages do not include matching cell CPU core-count inventory.
+- Cluster and per-server memory capacity using `memTotal` and `memAvailable`; report total, available, used, and used percentage.
+- Top I/O spike diagnostics with read/write MB/sec, read/write requests/sec, and isolated-vs-broad classification.
+- Min, average, max, p95, first sample, and last sample summaries.
+- Database-server capacity metrics found in the ExaCHK package.
+
+Network metrics are intentionally excluded from default reporting because they were not a primary planning concern and were the largest processing-cost input. The analyzer still has an explicit `--include-network` flag for future investigation, but do not mention network in default report summaries unless that flag was used.
+
+## Interpretation Rules
+
+- CPU busy percentage is calculated as `100 - %idle`.
+- `CPU(s)` from Linux `lscpu` means logical CPUs / hardware threads.
+- Physical cores/OCPUs are calculated as `Socket(s) x Core(s) per socket`.
+- For the current Exadata data, each DB server has `32` logical CPUs and `16` physical cores/OCPUs.
+- Capacity planning should size against the busiest database server, not the cluster average, because many workloads do not parallelize evenly across both RAC nodes.
+- Memory used is `memTotal - memAvailable`.
+- Cell I/O spikes should be interpreted by comparing the top disk to other disks on the same storage cell at the same timestamp.
+
+## Verification
+
+Run:
+
+```bash
+PYENV_VERSION=tools-311 python -m py_compile scripts/exachk_analyzer.py
+PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py
+```
+
+Then check:
+
+```bash
+find reports/exachk-analysis -maxdepth 1 -type f -print | sort
+rg -n "CPU Capacity and Busy OCPUs|Cluster Memory Capacity|Top I/O Spikes" reports/exachk-analysis/*_capacity_report.html
+```
+
+Expected report index:
+
+```text
+reports/exachk-analysis/index.html
+```
+
+## Thresholds
+
+Use these planning guardrails unless the user provides customer-specific thresholds:
+
+- CPU: warning 70%, critical 85%.
+- Memory: warning 80%, critical 90%.
+- Cell disk I/O utilization: warning 70%, critical 85%.
+- Storage capacity: warning 80%, critical 90%.
