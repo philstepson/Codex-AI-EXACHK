@@ -102,6 +102,33 @@ PYENV_VERSION=tools-311 python -m exachk_analyzer --help
 rg -n "CPU Capacity and Busy OCPUs|Cluster Memory Capacity|Top I/O Spikes" reports/exachk-analysis/*_capacity_report.html
 ```
 
+## Next Session Reminder
+
+The local workspace was cleaned up to preserve disk space. The ExaCHK ZIP files and generated reports were removed locally because the source ZIPs are available in SharePoint and reports are reproducible.
+
+To regenerate reports:
+
+1. Copy the ExaCHK ZIP files back into `exachk-data/`.
+2. Run:
+
+```bash
+PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py
+```
+
+3. Open:
+
+```text
+reports/exachk-analysis/index.html
+```
+
+Planned next review:
+
+- Regenerate the reports.
+- Show them to colleagues.
+- Collect feedback on readability and whether the metric presentation is intuitive.
+- Confirm that CPU, memory, and I/O displays are obvious without extra explanation.
+- Adjust labels, tables, chart placement, or executive summaries based on feedback.
+
 ## Git Status
 
 This directory has been initialized as a local Git repository on branch `main`.
