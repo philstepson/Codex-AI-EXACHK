@@ -48,12 +48,23 @@ Different recent window:
 PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py --days 30
 ```
 
+Autoscale planning defaults to the ODyS `maxthreshold` convention of 80% CPU and a 4 OCPU cluster floor:
+
+```bash
+PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py \
+  --autoscale-target-pct 80 \
+  --autoscale-floor-ocpus 4
+```
+
 ## Outputs
 
 The analyzer writes:
 
 - `reports/exachk-analysis/index.html`
 - `reports/exachk-analysis/<cluster>_capacity_report.html`
+- `reports/exachk-analysis/plots/<cluster>/html/<cluster>_standalone_plots.html`
+- `reports/exachk-analysis/<cluster>_autoscale_plan.csv`
+- `reports/exachk-analysis/<cluster>_autoscale_occurrences.csv`
 - `reports/exachk-analysis/<cluster>_summary.csv`
 - `reports/exachk-analysis/<cluster>_timeseries_5min.csv`
 
@@ -66,6 +77,18 @@ Each cluster report includes:
 - Top I/O spike diagnostics with read/write throughput, request rates, and isolated-vs-broad classification
 - Min, average, max, p95, first sample, and last sample summaries
 - Database server metrics found in the ExaCHK package
+
+The standalone Plotly page adds:
+
+- Cluster-level OCPU autoscale plan using 5-minute CPU peaks
+- OCPU setting occurrence distribution with cluster-total and per-node values
+- Recommended ODyS parameters using `maxthreshold=80`, `minthreshold=60`, `minocpu=4`, `loadtype=max`, and a 5-minute interval
+- 5-minute and hourly CPU peak/valley charts
+- Cluster memory used chart
+- Cell R/W IOPS chart
+- ASM storage-used snapshot from `a_asm_capacity_data.out`
+
+Autoscale logic treats current measured cluster total OCPUs as the license ceiling. The recommended cluster total OCPU setting is capped at that ceiling, never goes below the configured floor, and remains divisible by the database server count so both servers keep equal OCPU allocation. Per-node OCPUs may be odd, for example 3 OCPUs per node is 6 OCPUs cluster total.
 
 ## Current Thresholds
 

@@ -41,6 +41,9 @@ CELL_IO_WARN = 70.0
 CELL_IO_CRIT = 85.0
 STORAGE_WARN = 80.0
 STORAGE_CRIT = 90.0
+AUTOSCALE_TARGET_PCT = 80.0
+AUTOSCALE_MIN_THRESHOLD_PCT = 60.0
+AUTOSCALE_FLOOR_OCPUS = 4.0
 REPORT_TIMESERIES_METRICS = {
     "cpu_used_pct",
     "memory_used_pct",
@@ -56,6 +59,9 @@ REPORT_TIMESERIES_METRICS = {
     "CD_IO_RQ_W_LG_SEC",
     "CD_IO_RQ_W_SM_SEC",
     "network_total_mb_sec",
+    "asm_total_mb",
+    "asm_free_mb",
+    "storage_used_pct",
     "DS_TEMP",
     "DS_CPU_COUNT",
 }
@@ -309,6 +315,36 @@ def parse_csv_metric_file_fast(
             agg.add(cluster, source, host, entity, metric, timestamp_ms, value)
 
 
+def parse_asm_capacity_file_fast(zf: zipfile.ZipFile, agg: Aggregator, cluster: str, member: str) -> None:
+    with zf.open(member) as fh:
+        wrapper = io.TextIOWrapper(fh, encoding="utf-8", errors="replace", newline="")
+        for raw in wrapper:
+            parts = raw.split()
+            if len(parts) < 7:
+                continue
+            timestamp_ms = asm_timestamp_to_ms(" ".join(parts[:2]))
+            if timestamp_ms is None:
+                continue
+            diskgroup = parts[2]
+            total_mb = to_float(parts[3])
+            free_mb = to_float(parts[4])
+            used_pct = to_float(parts[5])
+            if total_mb is not None:
+                agg.add(cluster, "storage", "ASM", diskgroup, "asm_total_mb", timestamp_ms, total_mb)
+            if free_mb is not None:
+                agg.add(cluster, "storage", "ASM", diskgroup, "asm_free_mb", timestamp_ms, free_mb)
+            if used_pct is not None:
+                agg.add(cluster, "storage", "ASM", diskgroup, "storage_used_pct", timestamp_ms, used_pct)
+
+
+def asm_timestamp_to_ms(value: str) -> int | None:
+    try:
+        parsed = datetime.strptime(value, "%d-%b-%Y %H:%M:%S.%f")
+    except ValueError:
+        return None
+    return int(parsed.timestamp() * 1000)
+
+
 def iso_to_ms(value: str) -> int | None:
     try:
         parsed = datetime.fromisoformat(value)
@@ -436,6 +472,8 @@ def load_cluster_data(cluster_input: ClusterInput, include_network: bool) -> tup
                         "CD_IO_BY_W_SM_SEC",
                     },
                 )
+            elif member.endswith("/outfiles/a_asm_capacity_data.out"):
+                parse_asm_capacity_file_fast(zf, agg, cluster_input.cluster, member)
             elif "/outfiles/capacity_db_cli_" in member and member.endswith(".out"):
                 host = Path(member).stem.replace("capacity_db_cli_", "")
                 parse_csv_metric_file_fast(zf, agg, cluster_input.cluster, member, "database_server", host)
@@ -558,6 +596,151 @@ def top_timeseries(df: pd.DataFrame, source: str, metric: str, top_n: int = 12) 
     return subset[mask].copy().sort_values("timestamp")
 
 
+def cluster_cpu_autoscale_plan(
+    df: pd.DataFrame,
+    metadata: dict,
+    target_pct: float = AUTOSCALE_TARGET_PCT,
+    floor_ocpus: float = AUTOSCALE_FLOOR_OCPUS,
+) -> pd.DataFrame:
+    inventory = cpu_inventory_map(metadata)
+    db_hosts = {
+        host: float(item.get("physical_cores_ocpus") or 0)
+        for host, item in inventory.items()
+        if item.get("physical_cores_ocpus")
+    }
+    if not db_hosts:
+        return pd.DataFrame()
+
+    cpu = df[
+        df["source"].eq("cpu")
+        & df["metric"].eq("cpu_used_pct")
+        & df["host"].astype(str).isin(db_hosts)
+    ].copy()
+    if cpu.empty:
+        return pd.DataFrame()
+
+    host_count = len(db_hosts)
+    current_cluster_ocpus = sum(db_hosts.values())
+    scale_step_ocpus = float(host_count)
+    effective_floor_ocpus = math.ceil(floor_ocpus / scale_step_ocpus) * scale_step_ocpus
+    target_fraction = target_pct / 100.0
+    cpu["host_ocpus"] = cpu["host"].map(db_hosts)
+    cpu["used_ocpus"] = cpu["value"] / 100.0 * cpu["host_ocpus"]
+    cpu["required_cluster_ocpus_for_host"] = cpu["used_ocpus"] / target_fraction * host_count
+
+    grouped = cpu.groupby("timestamp", sort=True)
+    plan = grouped.agg(
+        peak_host_cpu_pct=("value", "max"),
+        used_cluster_ocpus=("used_ocpus", "sum"),
+        required_cluster_ocpus=("required_cluster_ocpus_for_host", "max"),
+    ).reset_index()
+    plan["current_cluster_ocpus"] = current_cluster_ocpus
+    plan["floor_ocpus"] = effective_floor_ocpus
+    plan["target_cpu_pct"] = target_pct
+    plan["license_ceiling_ocpus"] = current_cluster_ocpus
+    plan["scale_step_ocpus"] = scale_step_ocpus
+    plan["uncapped_required_ocpus"] = plan["required_cluster_ocpus"].clip(lower=effective_floor_ocpus)
+    plan["recommended_ocpus"] = plan["uncapped_required_ocpus"].map(
+        lambda value: math.ceil(value / scale_step_ocpus) * scale_step_ocpus
+    )
+    plan["recommended_ocpus"] = plan["recommended_ocpus"].clip(upper=current_cluster_ocpus)
+    plan["recommended_ocpus"] = plan["recommended_ocpus"].clip(lower=effective_floor_ocpus)
+    plan["recommended_ocpus"] = plan["recommended_ocpus"].astype(int)
+    plan["license_capped"] = plan["uncapped_required_ocpus"] > current_cluster_ocpus
+    plan["planned_per_host_ocpus"] = plan["recommended_ocpus"] / host_count
+    plan["recommended_per_node_ocpus"] = plan["planned_per_host_ocpus"]
+    plan["planned_peak_cpu_pct"] = plan["peak_host_cpu_pct"] * (current_cluster_ocpus / host_count) / plan["planned_per_host_ocpus"]
+    return plan.sort_values("timestamp")
+
+
+def autoscale_occurrence_table(plan: pd.DataFrame) -> pd.DataFrame:
+    if plan.empty:
+        return pd.DataFrame()
+    total = len(plan)
+    grouped = plan.groupby("recommended_ocpus", sort=True).agg(
+        recommended_per_node_ocpus=("recommended_per_node_ocpus", "first"),
+        samples=("timestamp", "count"),
+        first_sample=("timestamp", "min"),
+        last_sample=("timestamp", "max"),
+        max_peak_host_cpu_pct=("peak_host_cpu_pct", "max"),
+        max_planned_peak_cpu_pct=("planned_peak_cpu_pct", "max"),
+        license_capped_samples=("license_capped", "sum"),
+    ).reset_index()
+    grouped["percent_of_time"] = grouped["samples"] / total * 100.0
+    return grouped[
+        [
+            "recommended_ocpus",
+            "recommended_per_node_ocpus",
+            "samples",
+            "percent_of_time",
+            "max_peak_host_cpu_pct",
+            "max_planned_peak_cpu_pct",
+            "license_capped_samples",
+            "first_sample",
+            "last_sample",
+        ]
+    ]
+
+
+def cluster_memory_timeseries(df: pd.DataFrame) -> pd.DataFrame:
+    memory = df[df["source"].eq("memory")]
+    if memory.empty:
+        return pd.DataFrame()
+    idx = ["cluster", "host", "entity", "timestamp"]
+    pivot = memory[memory["metric"].isin({"memTotal", "memAvailable"})].pivot_table(
+        index=idx, columns="metric", values="value", aggfunc="mean"
+    ).reset_index()
+    if pivot.empty or not {"memTotal", "memAvailable"}.issubset(pivot.columns):
+        return pd.DataFrame()
+    pivot["total_gb"] = pivot["memTotal"] / 1024.0
+    pivot["available_gb"] = pivot["memAvailable"] / 1024.0
+    pivot["used_gb"] = pivot["total_gb"] - pivot["available_gb"]
+    by_time = pivot.groupby("timestamp", sort=True).agg(
+        total_gb=("total_gb", "sum"),
+        available_gb=("available_gb", "sum"),
+        used_gb=("used_gb", "sum"),
+    ).reset_index()
+    by_time["used_pct"] = by_time["used_gb"] / by_time["total_gb"] * 100.0
+    return by_time
+
+
+def io_iops_timeseries(df: pd.DataFrame) -> pd.DataFrame:
+    metrics = {
+        "CD_IO_RQ_R_LG_SEC": "read_iops",
+        "CD_IO_RQ_R_SM_SEC": "read_iops",
+        "CD_IO_RQ_W_LG_SEC": "write_iops",
+        "CD_IO_RQ_W_SM_SEC": "write_iops",
+    }
+    cell = df[df["source"].eq("cell_io") & df["metric"].isin(metrics)].copy()
+    if cell.empty:
+        return pd.DataFrame()
+    cell["direction"] = cell["metric"].map(metrics)
+    return (
+        cell.groupby(["timestamp", "direction"], sort=True)["value"]
+        .sum()
+        .unstack(fill_value=0.0)
+        .reset_index()
+    )
+
+
+def storage_snapshot(df: pd.DataFrame) -> pd.DataFrame:
+    storage = df[df["source"].eq("storage")]
+    if storage.empty:
+        return pd.DataFrame()
+    pivot = storage.pivot_table(
+        index=["timestamp", "host", "entity"],
+        columns="metric",
+        values="value",
+        aggfunc="mean",
+    ).reset_index()
+    if "storage_used_pct" not in pivot.columns:
+        return pd.DataFrame()
+    pivot["total_tb"] = pivot.get("asm_total_mb", pd.Series(dtype=float)) / 1024.0 / 1024.0
+    pivot["free_tb"] = pivot.get("asm_free_mb", pd.Series(dtype=float)) / 1024.0 / 1024.0
+    pivot["used_tb"] = pivot["total_tb"] - pivot["free_tb"]
+    return pivot.sort_values(["timestamp", "entity"])
+
+
 def threshold_status(value: float | None, warn: float, crit: float, lower_is_better: bool = False) -> str:
     if value is None or pd.isna(value):
         return "No data"
@@ -622,6 +805,205 @@ def make_dual_network_chart(data: pd.DataFrame, title: str) -> str:
         legend={"orientation": "h", "y": -0.25},
     )
     return plot(fig, include_plotlyjs=False, output_type="div")
+
+
+def make_autoscale_chart(plan: pd.DataFrame, title: str) -> str:
+    if plan.empty:
+        return f"<p class='empty'>No CPU autoscale data found for {title}.</p>"
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=plan["timestamp"],
+            y=plan["required_cluster_ocpus"],
+            mode="lines",
+            name="Required OCPUs at target",
+            line={"color": "#4367a7", "width": 1.8},
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=plan["timestamp"],
+            y=plan["recommended_ocpus"],
+            mode="lines",
+            name="Recommended cluster total OCPUs",
+            line={"color": "#2f8f46", "width": 2.6},
+            line_shape="hv",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=plan["timestamp"],
+            y=plan["used_cluster_ocpus"],
+            mode="lines",
+            name="Observed busy OCPUs",
+            line={"color": "#7a6bb3", "width": 1.6},
+        )
+    )
+    ceiling = float(plan["license_ceiling_ocpus"].iloc[0])
+    floor = float(plan["floor_ocpus"].iloc[0])
+    target = float(plan["target_cpu_pct"].iloc[0])
+    fig.add_hline(y=ceiling, line_dash="dash", line_color="#c83232", annotation_text="license ceiling")
+    fig.add_hline(y=floor, line_dash="dot", line_color="#52616f", annotation_text="floor")
+    fig.update_layout(
+        title=f"{title}<br><span style='font-size: 15px;'>Target max CPU {target:g}%; floor {floor:g} OCPUs; ceiling {ceiling:g} OCPUs</span>",
+        xaxis_title="Sample time",
+        yaxis_title="Cluster total OCPUs",
+        template="plotly_white",
+        height=520,
+        margin={"l": 60, "r": 30, "t": 90, "b": 50},
+        legend={"orientation": "h", "y": -0.2},
+    )
+    return plot(fig, include_plotlyjs=False, output_type="div")
+
+
+def make_cpu_distribution_chart(plan: pd.DataFrame, title: str) -> str:
+    occurrences = autoscale_occurrence_table(plan)
+    if occurrences.empty:
+        return f"<p class='empty'>No autoscale occurrence data found for {title}.</p>"
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            x=occurrences["recommended_ocpus"].astype(str),
+            y=occurrences["percent_of_time"],
+            text=occurrences["percent_of_time"].map(lambda x: f"{x:.1f}%"),
+            textposition="outside",
+            marker={"color": "#4367a7"},
+            name="Percent of time",
+        )
+    )
+    fig.update_layout(
+        title=title,
+        xaxis_title="Recommended cluster total OCPUs",
+        yaxis_title="Percent of sampled intervals",
+        template="plotly_white",
+        height=440,
+        margin={"l": 60, "r": 30, "t": 60, "b": 55},
+        showlegend=False,
+    )
+    return plot(fig, include_plotlyjs=False, output_type="div")
+
+
+def make_cpu_peak_chart(data: pd.DataFrame, title: str, frequency: str = "5-minute") -> str:
+    if data.empty:
+        return f"<p class='empty'>No CPU data found for {title}.</p>"
+    fig = go.Figure()
+    for label, group in data.groupby("host", sort=True):
+        fig.add_trace(
+            go.Scatter(
+                x=group["timestamp"],
+                y=group["value"],
+                mode="lines",
+                name=str(label),
+                line={"width": 1.3},
+            )
+        )
+    fig.add_hline(y=AUTOSCALE_TARGET_PCT, line_dash="dash", line_color="#c83232", annotation_text=f"{AUTOSCALE_TARGET_PCT:g}% target")
+    fig.update_layout(
+        title=f"{title} ({frequency})",
+        xaxis_title="Sample time",
+        yaxis_title="CPU used %",
+        template="plotly_white",
+        height=460,
+        margin={"l": 55, "r": 30, "t": 65, "b": 50},
+        legend={"orientation": "h", "y": -0.25},
+    )
+    return plot(fig, include_plotlyjs=False, output_type="div")
+
+
+def make_memory_cluster_chart(data: pd.DataFrame, title: str) -> str:
+    if data.empty:
+        return f"<p class='empty'>No memory data found for {title}.</p>"
+    fig = make_subplots(specs=[[{"secondary_y": True}]])
+    fig.add_trace(
+        go.Scatter(x=data["timestamp"], y=data["used_gb"], mode="lines", name="Used memory GB", line={"width": 1.8}),
+        secondary_y=False,
+    )
+    fig.add_trace(
+        go.Scatter(x=data["timestamp"], y=data["used_pct"], mode="lines", name="Used memory %", line={"width": 1.5}),
+        secondary_y=True,
+    )
+    fig.add_hline(y=MEM_WARN, line_dash="dash", line_color="#d88a00", secondary_y=True, annotation_text=f"warn {MEM_WARN:g}%")
+    fig.add_hline(y=MEM_CRIT, line_dash="dash", line_color="#c83232", secondary_y=True, annotation_text=f"crit {MEM_CRIT:g}%")
+    fig.update_layout(
+        title=title,
+        template="plotly_white",
+        height=480,
+        margin={"l": 60, "r": 60, "t": 65, "b": 50},
+        legend={"orientation": "h", "y": -0.22},
+    )
+    fig.update_xaxes(title_text="Sample time")
+    fig.update_yaxes(title_text="Used memory GB", secondary_y=False)
+    fig.update_yaxes(title_text="Used memory %", secondary_y=True)
+    return plot(fig, include_plotlyjs=False, output_type="div")
+
+
+def make_iops_chart(data: pd.DataFrame, title: str) -> str:
+    if data.empty:
+        return f"<p class='empty'>No R/W IOPS data found for {title}.</p>"
+    fig = go.Figure()
+    if "read_iops" in data:
+        fig.add_trace(go.Scatter(x=data["timestamp"], y=data["read_iops"], mode="lines", name="Read IOPS", line={"width": 1.5}))
+    if "write_iops" in data:
+        fig.add_trace(go.Scatter(x=data["timestamp"], y=data["write_iops"], mode="lines", name="Write IOPS", line={"width": 1.5}))
+    fig.update_layout(
+        title=title,
+        xaxis_title="Sample time",
+        yaxis_title="Requests/sec",
+        template="plotly_white",
+        height=460,
+        margin={"l": 60, "r": 30, "t": 65, "b": 50},
+        legend={"orientation": "h", "y": -0.22},
+    )
+    return plot(fig, include_plotlyjs=False, output_type="div")
+
+
+def make_storage_chart(data: pd.DataFrame, title: str) -> str:
+    if data.empty:
+        return f"<p class='empty'>No ASM storage capacity snapshot found for {title}.</p>"
+    fig = go.Figure()
+    fig.add_trace(
+        go.Bar(
+            x=data["entity"],
+            y=data["storage_used_pct"],
+            text=data["storage_used_pct"].map(lambda x: f"{x:.1f}%"),
+            textposition="outside",
+            marker={"color": "#4367a7"},
+            customdata=data[["used_tb", "free_tb", "total_tb"]].round(2),
+            hovertemplate="Diskgroup=%{x}<br>Used=%{y:.2f}%<br>Used TB=%{customdata[0]}<br>Free TB=%{customdata[1]}<br>Total TB=%{customdata[2]}<extra></extra>",
+        )
+    )
+    fig.add_hline(y=STORAGE_WARN, line_dash="dash", line_color="#d88a00", annotation_text=f"warn {STORAGE_WARN:g}%")
+    fig.add_hline(y=STORAGE_CRIT, line_dash="dash", line_color="#c83232", annotation_text=f"crit {STORAGE_CRIT:g}%")
+    fig.update_layout(
+        title=title,
+        xaxis_title="ASM diskgroup",
+        yaxis_title="Storage used %",
+        template="plotly_white",
+        height=430,
+        margin={"l": 55, "r": 30, "t": 65, "b": 55},
+        showlegend=False,
+    )
+    return plot(fig, include_plotlyjs=False, output_type="div")
+
+
+def odys_config_table(plan: pd.DataFrame) -> str:
+    if plan.empty:
+        return "<p class='empty'>No ODyS configuration data available.</p>"
+    current_cluster_ocpus = float(plan["current_cluster_ocpus"].iloc[0])
+    floor_ocpus = float(plan["floor_ocpus"].iloc[0])
+    target_pct = float(plan["target_cpu_pct"].iloc[0])
+    rows = pd.DataFrame(
+        [
+            {"parameter": "maxthreshold", "recommended_value": f"{target_pct:g}", "basis": "ODyS scale-up threshold; default from ODys.pdf is 80%"},
+            {"parameter": "minthreshold", "recommended_value": f"{AUTOSCALE_MIN_THRESHOLD_PCT:g}", "basis": "ODyS scale-down threshold; default from ODys.pdf is 60%"},
+            {"parameter": "minocpu", "recommended_value": f"{floor_ocpus:g}", "basis": "Lower OCPU bound; ODys.pdf default is 4"},
+            {"parameter": "maxocpu", "recommended_value": f"{current_cluster_ocpus:g}", "basis": "Measured allocated cluster total OCPUs, treated as license ceiling"},
+            {"parameter": "ocpu", "recommended_value": f"{float(plan['scale_step_ocpus'].iloc[0]):g}", "basis": "ODyS default scale factor for OCPU systems; equals node count and preserves equal per-node OCPUs"},
+            {"parameter": "loadtype", "recommended_value": "max", "basis": "ODyS default and recommended for unbalanced RAC node load"},
+            {"parameter": "interval", "recommended_value": "300", "basis": "Aligns to ExaCHK 5-minute samples and common ODyS example"},
+        ]
+    )
+    return make_table(rows, ["parameter", "recommended_value", "basis"], max_rows=20)
 
 
 def make_table(df: pd.DataFrame, columns: list[str], max_rows: int = 20) -> str:
@@ -1002,6 +1384,7 @@ def render_report(
     metadata: dict,
     out_html: Path,
     window_label: str,
+    plots_href: str | None = None,
 ) -> None:
     cpu_data = aggregate_timeseries(df, "cpu", "cpu_used_pct")
     mem_data = aggregate_timeseries(df, "memory", "memory_used_pct")
@@ -1022,6 +1405,11 @@ def render_report(
             "<h3>Network Throughput</h3>"
             + make_table(net_summary, ["host", "entity", "samples", "min", "avg", "max", "p95", "first_sample", "last_sample"])
         )
+    standalone_link_html = (
+        f"<p><a href='{plots_href}'>Open standalone capacity and autoscale Plotly graphs</a></p>"
+        if plots_href
+        else ""
+    )
 
     html = f"""<!doctype html>
 <html lang="en">
@@ -1068,6 +1456,7 @@ def render_report(
       {inventory_html(metadata)}
       {executive_cards(summary, metadata)}
       {findings(summary, metadata)}
+      {standalone_link_html}
       <p class="note">Thresholds used: CPU warning {CPU_WARN:g}% / critical {CPU_CRIT:g}%; memory warning {MEM_WARN:g}% / critical {MEM_CRIT:g}%; cell I/O warning {CELL_IO_WARN:g}% / critical {CELL_IO_CRIT:g}%; storage capacity warning {STORAGE_WARN:g}% / critical {STORAGE_CRIT:g}%.</p>
     </section>
 
@@ -1109,10 +1498,144 @@ def render_report(
     out_html.write_text(html, encoding="utf-8")
 
 
-def write_csvs(cluster: str, df: pd.DataFrame, summary: pd.DataFrame, output_dir: Path) -> None:
+def render_standalone_plots(
+    cluster: str,
+    df: pd.DataFrame,
+    metadata: dict,
+    output_dir: Path,
+    window_label: str,
+    autoscale_target_pct: float,
+    autoscale_floor_ocpus: float,
+) -> tuple[Path, pd.DataFrame, pd.DataFrame]:
+    plots_dir = output_dir / "plots" / cluster / "html"
+    plots_dir.mkdir(parents=True, exist_ok=True)
+    plan = cluster_cpu_autoscale_plan(df, metadata, autoscale_target_pct, autoscale_floor_ocpus)
+    occurrences = autoscale_occurrence_table(plan)
+
+    cpu_5min = aggregate_timeseries(df, "cpu", "cpu_used_pct")
+    cpu_hourly = pd.DataFrame()
+    if not cpu_5min.empty:
+        cpu_hourly = (
+            cpu_5min.set_index("timestamp")
+            .groupby("host")["value"]
+            .resample("1h")
+            .mean()
+            .dropna()
+            .reset_index()
+            .sort_values("timestamp")
+        )
+    memory = cluster_memory_timeseries(df)
+    iops = io_iops_timeseries(df)
+    storage = storage_snapshot(df)
+
+    plan_csv = plots_dir / f"{cluster}_autoscale_plan.csv"
+    occurrences_csv = plots_dir / f"{cluster}_autoscale_occurrences.csv"
+    if not plan.empty:
+        plan.to_csv(plan_csv, index=False)
+    if not occurrences.empty:
+        occurrences.to_csv(occurrences_csv, index=False)
+
+    occurrence_table_html = make_table(
+        occurrences,
+        [
+            "recommended_ocpus",
+            "recommended_per_node_ocpus",
+            "samples",
+            "percent_of_time",
+            "max_peak_host_cpu_pct",
+            "max_planned_peak_cpu_pct",
+            "license_capped_samples",
+            "first_sample",
+            "last_sample",
+        ],
+        max_rows=40,
+    )
+    storage_table_html = make_table(
+        storage,
+        ["timestamp", "entity", "total_tb", "used_tb", "free_tb", "storage_used_pct"],
+        max_rows=20,
+    )
+
+    html = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>ExaCHK Standalone Capacity Plots - {cluster}</title>
+  <script src="https://cdn.plot.ly/plotly-3.1.0.min.js"></script>
+  <style>
+    body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #1f2933; background: #f6f7f9; }}
+    header {{ background: #102232; color: white; padding: 28px 36px; }}
+    header h1 {{ margin: 0 0 8px; font-size: 28px; font-weight: 650; }}
+    header p {{ margin: 0; color: #d4dde5; }}
+    main {{ max-width: 1480px; margin: 0 auto; padding: 26px 28px 48px; }}
+    section {{ background: white; border: 1px solid #d8dee6; border-radius: 8px; padding: 20px; margin: 0 0 18px; }}
+    h2 {{ margin: 0 0 12px; font-size: 20px; }}
+    table.data {{ border-collapse: collapse; width: 100%; font-size: 13px; margin-top: 10px; }}
+    table.data th, table.data td {{ border-bottom: 1px solid #e4e9ef; padding: 7px 8px; text-align: left; }}
+    table.data th {{ background: #f1f4f7; color: #334; }}
+    .empty {{ color: #687684; font-style: italic; }}
+    .note {{ color: #52616f; font-size: 13px; }}
+  </style>
+</head>
+<body>
+  <header>
+    <h1>ExaCHK Standalone Capacity Plots - {cluster}</h1>
+    <p>Standalone Plotly graphs from ExaCHK workload-capacity data. Reporting window: {window_label}.</p>
+  </header>
+  <main>
+    <section>
+      <h2>CPU Peaks and Valleys</h2>
+      <p class="note">These charts show the observed workload variability before autoscale planning is applied. The 5-minute view preserves peak and valley behavior; the hourly view smooths the shape for longer-range pattern review.</p>
+      {make_cpu_peak_chart(cpu_5min, "Database Server CPU Used", "5-minute samples")}
+      {make_cpu_peak_chart(cpu_hourly, "Database Server CPU Used", "hourly averages")}
+    </section>
+    <section>
+      <h2>Cluster OCPU Autoscale Plan</h2>
+      <p class="note">The plan sizes at cluster level because OCPU changes apply evenly across database servers. Recommended OCPUs are shown as cluster totals plus per-node equivalents; per-node values may be odd as long as the cluster total is divisible by the database server count. The measured cluster total OCPU allocation is treated as the license ceiling, the minimum cluster floor is {autoscale_floor_ocpus:g} OCPUs, and the default ODyS scale-up threshold is {autoscale_target_pct:g}%.</p>
+      {make_autoscale_chart(plan, "Cluster OCPU Autoscale Plan")}
+      {make_cpu_distribution_chart(plan, "Recommended OCPU Setting Occurrences")}
+      {occurrence_table_html}
+      <h2>Recommended ODyS Parameters</h2>
+      {odys_config_table(plan)}
+    </section>
+    <section>
+      <h2>Memory Used</h2>
+      {make_memory_cluster_chart(memory, "Cluster Memory Used")}
+    </section>
+    <section>
+      <h2>R/W IOPS</h2>
+      {make_iops_chart(iops, "Cell R/W IOPS")}
+    </section>
+    <section>
+      <h2>Storage Used</h2>
+      <p class="note">ASM storage capacity is available in these packages as a collection-time snapshot rather than a 5-minute time series.</p>
+      {make_storage_chart(storage, "ASM Storage Used")}
+      {storage_table_html}
+    </section>
+  </main>
+</body>
+</html>
+"""
+    out_html = plots_dir / f"{cluster}_standalone_plots.html"
+    out_html.write_text(html, encoding="utf-8")
+    return out_html, plan, occurrences
+
+
+def write_csvs(
+    cluster: str,
+    df: pd.DataFrame,
+    summary: pd.DataFrame,
+    output_dir: Path,
+    autoscale_plan: pd.DataFrame | None = None,
+    autoscale_occurrences: pd.DataFrame | None = None,
+) -> None:
     focused = df[df["metric"].isin(REPORT_TIMESERIES_METRICS)].copy()
     focused.to_csv(output_dir / f"{cluster}_timeseries_5min.csv", index=False)
     summary.to_csv(output_dir / f"{cluster}_summary.csv", index=False)
+    if autoscale_plan is not None and not autoscale_plan.empty:
+        autoscale_plan.to_csv(output_dir / f"{cluster}_autoscale_plan.csv", index=False)
+    if autoscale_occurrences is not None and not autoscale_occurrences.empty:
+        autoscale_occurrences.to_csv(output_dir / f"{cluster}_autoscale_occurrences.csv", index=False)
 
 
 def filter_window(df: pd.DataFrame, days: int | None) -> tuple[pd.DataFrame, str]:
@@ -1128,7 +1651,14 @@ def filter_window(df: pd.DataFrame, days: int | None) -> tuple[pd.DataFrame, str
     return filtered, f"latest {days} days ({start} to {last})"
 
 
-def analyze(input_dir: Path, output_dir: Path, days: int | None, include_network: bool) -> None:
+def analyze(
+    input_dir: Path,
+    output_dir: Path,
+    days: int | None,
+    include_network: bool,
+    autoscale_target_pct: float,
+    autoscale_floor_ocpus: float,
+) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     zip_paths = sorted(input_dir.glob("*.zip"))
     if not zip_paths:
@@ -1144,14 +1674,26 @@ def analyze(input_dir: Path, output_dir: Path, days: int | None, include_network
         print(f"  reporting {len(sampled):,} rows for {window_label}", flush=True)
         summary = summarize(sampled)
         report_path = output_dir / f"{cluster_input.cluster}_capacity_report.html"
-        render_report(cluster_input.cluster, sampled, summary, metadata, report_path, window_label)
-        write_csvs(cluster_input.cluster, sampled, summary, output_dir)
+        plots_path, autoscale_plan, autoscale_occurrences = render_standalone_plots(
+            cluster_input.cluster,
+            sampled,
+            metadata,
+            output_dir,
+            window_label,
+            autoscale_target_pct,
+            autoscale_floor_ocpus,
+        )
+        plots_href = plots_path.relative_to(output_dir).as_posix()
+        render_report(cluster_input.cluster, sampled, summary, metadata, report_path, window_label, plots_href)
+        write_csvs(cluster_input.cluster, sampled, summary, output_dir, autoscale_plan, autoscale_occurrences)
         print(f"  wrote {report_path}", flush=True)
+        print(f"  wrote {plots_path}", flush=True)
         index_rows.append(
             {
                 "cluster": cluster_input.cluster,
                 "zip": zip_path.name,
                 "report": report_path.name,
+                "plots": plots_href,
                 "series_rows": len(sampled),
                 "summary_rows": len(summary),
             }
@@ -1162,7 +1704,7 @@ def analyze(input_dir: Path, output_dir: Path, days: int | None, include_network
 
 def write_index(rows: list[dict], output_dir: Path) -> None:
     links = "\n".join(
-        f"<tr><td>{row['cluster']}</td><td>{row['zip']}</td><td><a href='{row['report']}'>{row['report']}</a></td><td>{row['series_rows']:,}</td><td>{row['summary_rows']:,}</td></tr>"
+        f"<tr><td>{row['cluster']}</td><td>{row['zip']}</td><td><a href='{row['report']}'>{row['report']}</a></td><td><a href='{row['plots']}'>standalone plots</a></td><td>{row['series_rows']:,}</td><td>{row['summary_rows']:,}</td></tr>"
         for row in rows
     )
     html = f"""<!doctype html>
@@ -1180,7 +1722,7 @@ def write_index(rows: list[dict], output_dir: Path) -> None:
 <body>
   <h1>ExaCHK Capacity Reports</h1>
   <table>
-    <thead><tr><th>Cluster</th><th>Source ZIP</th><th>Report</th><th>5-min series rows</th><th>Summary rows</th></tr></thead>
+    <thead><tr><th>Cluster</th><th>Source ZIP</th><th>Report</th><th>Standalone plots</th><th>5-min series rows</th><th>Summary rows</th></tr></thead>
     <tbody>{links}</tbody>
   </table>
 </body>
@@ -1197,12 +1739,21 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--days", type=int, default=90, help="Report the latest N days of parsed history")
     parser.add_argument("--full-history", action="store_true", help="Report all parsed history instead of the latest window")
     parser.add_argument("--include-network", action="store_true", help="Parse and report detailed network metrics")
+    parser.add_argument("--autoscale-target-pct", type=float, default=AUTOSCALE_TARGET_PCT, help="Target maximum CPU percent / ODyS maxthreshold for OCPU autoscale planning")
+    parser.add_argument("--autoscale-floor-ocpus", type=float, default=AUTOSCALE_FLOOR_OCPUS, help="Minimum cluster OCPU setting for autoscale planning")
     return parser.parse_args()
 
 
 def main() -> None:
     args = parse_args()
-    analyze(args.input_dir, args.output_dir, None if args.full_history else args.days, args.include_network)
+    analyze(
+        args.input_dir,
+        args.output_dir,
+        None if args.full_history else args.days,
+        args.include_network,
+        args.autoscale_target_pct,
+        args.autoscale_floor_ocpus,
+    )
 
 
 if __name__ == "__main__":

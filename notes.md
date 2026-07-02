@@ -42,7 +42,7 @@ Default behavior:
 
 - Latest 90 days from each ExaCHK package.
 - Network metrics excluded from default reports.
-- Outputs per-cluster HTML reports, summary CSVs, and focused 5-minute time-series CSVs.
+- Outputs per-cluster HTML reports, standalone Plotly plot pages, autoscale CSVs, summary CSVs, and focused 5-minute time-series CSVs.
 
 Useful options:
 
@@ -50,6 +50,7 @@ Useful options:
 PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py --days 30
 PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py --full-history
 PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py --include-network
+PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py --autoscale-target-pct 80 --autoscale-floor-ocpus 4
 ```
 
 ## Report Scope
@@ -63,15 +64,20 @@ Default reports include:
 - Cluster and per-server memory capacity based on `memTotal` and `memAvailable`.
 - Top I/O spike diagnostics with read/write MB/sec, read/write requests/sec, and isolated-vs-broad classification.
 - Operator summaries with min, average, max, p95, first sample, and last sample.
+- Standalone Plotly pages under `reports/exachk-analysis/plots/<cluster>/html/` with autoscale plan, OCPU occurrence distribution, recommended ODyS parameters, CPU 5-minute and hourly views, cluster memory, R/W IOPS, and ASM storage used.
 
 ## Interpretation Decisions
 
-- Size CPU against the busiest database server, not cluster average.
+- Default capacity-report CPU summaries still show the busiest database server.
+- Autoscale planning is cluster-level because OCPU changes apply evenly across database servers.
 - `CPU(s)` from Linux `lscpu` is logical CPUs / hardware threads.
 - Physical cores/OCPUs are `Socket(s) x Core(s) per socket`.
 - For these clusters, each database server has 32 logical CPUs and 16 physical cores/OCPUs.
 - Used OCPUs are calculated as `busy percent x available OCPUs`.
+- Autoscale uses the ODyS default 80% `maxthreshold`, 60% `minthreshold`, a 4 OCPU cluster floor, `loadtype=max`, and current measured cluster OCPUs as the license ceiling.
+- Recommended cluster total OCPU settings are divisible by node count so database servers keep equal OCPU allocation; per-node OCPUs may be odd.
 - Memory used is calculated as `memTotal - memAvailable`.
+- ASM storage used is parsed from `outfiles/a_asm_capacity_data.out`; it is a collection-time snapshot, not a 5-minute time series.
 - Cell I/O spike diagnostics distinguish isolated disk hot spots from broad cell events.
 - Network was removed from the default report because it is not currently a planning focus and was the largest processing-cost input.
 
@@ -100,6 +106,7 @@ PYENV_VERSION=tools-311 python -m py_compile scripts/exachk_analyzer.py
 PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py
 PYENV_VERSION=tools-311 python -m exachk_analyzer --help
 rg -n "CPU Capacity and Busy OCPUs|Cluster Memory Capacity|Top I/O Spikes" reports/exachk-analysis/*_capacity_report.html
+rg -n "Cluster OCPU Autoscale Plan|R/W IOPS|Storage Used" reports/exachk-analysis/plots/*/html/*_standalone_plots.html
 ```
 
 ## Next Session Reminder
@@ -123,10 +130,9 @@ reports/exachk-analysis/index.html
 
 Planned next review:
 
-- Regenerate the reports.
 - Show them to colleagues.
-- Collect feedback on readability and whether the metric presentation is intuitive.
-- Confirm that CPU, memory, and I/O displays are obvious without extra explanation.
+- Collect feedback on readability and whether standalone autoscale, CPU, memory, storage, and IOPS views are intuitive.
+- Confirm that the ODyS-derived 80% CPU target, 60% scale-down threshold, and 4 OCPU floor match the desired autoscale planning convention.
 - Adjust labels, tables, chart placement, or executive summaries based on feedback.
 
 ## Git Status
