@@ -9,7 +9,39 @@ description: Analyze Oracle ExaCHK workload-capacity ZIP collections for Exadata
 
 1. Read `AGENTS.md`, `README.md`, and `notes.md` first.
 2. Treat `exachk-data/*.zip` as the source of truth. Read ZIP members directly; do not manually unzip the large archives unless debugging a parser issue.
-3. Run the current analyzer from the project root:
+3. Before every analysis run, validate the local OS and Python environment from the project root:
+
+```bash
+PYENV_VERSION=tools-311 python scripts/check_environment.py
+```
+
+The preflight verifies an active virtual environment, Python 3.11+, required `pandas` and `plotly` versions, analyzer presence, readable workload-capacity ZIPs with `outfiles` data, and a writable report destination. Stop and resolve any failure before running the analyzer.
+
+## Environment Setup and Recovery
+
+When preflight fails, explain the failed checks and guide the user through the smallest applicable fix. Do not proceed with report generation until the preflight passes.
+
+Prefer the existing `tools-311` pyenv environment when it is available:
+
+```bash
+PYENV_VERSION=tools-311 python -m pip install -r requirements.txt
+PYENV_VERSION=tools-311 python scripts/check_environment.py
+```
+
+If `tools-311` is missing but Python 3.11+ is available, create an isolated project environment rather than installing packages into the system Python:
+
+```bash
+python3.11 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python scripts/check_environment.py
+```
+
+If Python 3.11 is missing, tell the user that it must first be installed through their approved OS package manager or pyenv; then create `.venv` using the commands above. For a missing or corrupt ZIP, ask the user to provide or restore the ExaCHK workload-capacity archive. For an unwritable output path, ask for a writable destination and rerun preflight with `--output-dir <path>`.
+
+Installing Python or packages changes the user's OS environment. Explain the command and obtain approval before making those changes; afterward, rerun the preflight and report its result.
+
+4. Run the current analyzer from the project root:
 
 ```bash
 PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py
@@ -21,9 +53,9 @@ Equivalent package entry point:
 PYENV_VERSION=tools-311 python -m exachk_analyzer
 ```
 
-4. Default output is the latest 90 days, written to `reports/exachk-analysis/`.
-5. Use `--days N` for another recent window or `--full-history` for all retained history.
-6. Use `--autoscale-target-pct N` and `--autoscale-floor-ocpus N` to tune cluster-level OCPU autoscale planning. Defaults follow ODys.pdf: 80% max CPU and a 4 OCPU cluster floor.
+5. Default output is the latest 90 days, written to `reports/exachk-analysis/`.
+6. Use `--days N` for another recent window or `--full-history` for all retained history.
+7. Use `--autoscale-target-pct N` and `--autoscale-floor-ocpus N` to tune cluster-level OCPU autoscale planning. Defaults follow ODys.pdf: 80% max CPU and a 4 OCPU cluster floor.
 
 ## Current Report Scope
 
@@ -62,6 +94,7 @@ Network metrics are intentionally excluded from default reporting because they w
 Run:
 
 ```bash
+PYENV_VERSION=tools-311 python scripts/check_environment.py
 PYENV_VERSION=tools-311 python -m py_compile scripts/exachk_analyzer.py
 PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py
 ```

@@ -17,6 +17,32 @@ The current data set contains DEV, DR, and PROD cluster packages.
 Use the Python 3.11 pyenv environment that already has pandas and Plotly:
 
 ```bash
+PYENV_VERSION=tools-311 python scripts/check_environment.py
+```
+
+Run this preflight before every report generation. It checks that an isolated virtual environment is active, the Python version, `pandas` and `plotly` requirements, source ZIP integrity and workload-capacity contents, plus report-output write access. Resolve any reported issue before continuing.
+
+The repository normally uses the existing `tools-311` pyenv environment. To repair missing packages there:
+
+```bash
+PYENV_VERSION=tools-311 python -m pip install -r requirements.txt
+```
+
+If that environment is not available but Python 3.11+ is installed, create a project-local environment instead:
+
+```bash
+python3.11 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python scripts/check_environment.py
+.venv/bin/python scripts/exachk_analyzer.py
+```
+
+If Python 3.11 is missing, install it through your approved OS package manager or pyenv first, then create the `.venv`. The preflight prints these recovery paths when it detects a problem.
+
+Then generate the report:
+
+```bash
 PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py
 ```
 

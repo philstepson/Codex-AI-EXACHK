@@ -26,6 +26,23 @@ reports/exachk-analysis/index.html
 
 ## Current Analyzer
 
+Before any analyzer run, validate the Python environment and input archives:
+
+```bash
+PYENV_VERSION=tools-311 python scripts/check_environment.py
+```
+
+The preflight requires Python 3.11+, an active isolated environment, `pandas`, `plotly`, readable ExaCHK ZIPs containing workload-capacity data, and a writable report location. If the existing `tools-311` environment is unavailable, create a local environment and install the project requirements:
+
+```bash
+python3.11 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python scripts/check_environment.py
+```
+
+If Python 3.11 itself is missing, install it through an approved OS package manager or pyenv before creating `.venv`. Do not run the analyzer until preflight passes.
+
 Primary implementation:
 
 ```bash
@@ -102,6 +119,7 @@ Notable I/O finding:
 ## Validation Commands
 
 ```bash
+PYENV_VERSION=tools-311 python scripts/check_environment.py
 PYENV_VERSION=tools-311 python -m py_compile scripts/exachk_analyzer.py
 PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py
 PYENV_VERSION=tools-311 python -m exachk_analyzer --help
@@ -116,13 +134,19 @@ The local workspace was cleaned up to preserve disk space. The ExaCHK ZIP files 
 To regenerate reports:
 
 1. Copy the ExaCHK ZIP files back into `exachk-data/`.
-2. Run:
+2. Validate the environment:
+
+```bash
+PYENV_VERSION=tools-311 python scripts/check_environment.py
+```
+
+3. Run:
 
 ```bash
 PYENV_VERSION=tools-311 python scripts/exachk_analyzer.py
 ```
 
-3. Open:
+4. Open:
 
 ```text
 reports/exachk-analysis/index.html
